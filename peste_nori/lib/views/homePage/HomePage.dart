@@ -6,10 +6,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:peste_nori/controllers/UserProfileCtrl.dart';
 import 'package:peste_nori/globals.dart';
 import 'package:peste_nori/views/homePage/FullScreenImage.dart';
-import 'package:peste_nori/views/profile/AccountActions.dart';
 import 'ProfilePicture.dart';
-
-enum _HomeMenuAction { deleteAccount, signOut }
 
 class HomePage extends StatefulWidget {
   const HomePage({super.key});

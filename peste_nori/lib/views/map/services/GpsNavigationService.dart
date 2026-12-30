@@ -1,4 +1,3 @@
-
 import 'dart:async';
 import 'dart:math' as math;
 
@@ -7,6 +6,9 @@ import 'package:geolocator/geolocator.dart';
 import '../models/HikingRoute.dart';
 
 class TrailProgress {
+  final int sectionIndex;
+  final double sectionAlong;
+
   final double distanceFromTrailMeters;
   final double? remainingMeters;
   final double? routeLengthMeters;
@@ -15,7 +17,23 @@ class TrailProgress {
   final bool progressAvailable;
   final double? forwardBearing;
 
+  // Only compare chainage on the same continuous section. A point behind
+  // the hiker still has a distance, even when walking in reverse.
+  double? metersTo(TrailProgress target) {
+    if (sectionIndex != target.sectionIndex ||
+        offTrail ||
+        gpsAccuracyMeters > 50 ||
+        !gpsAccuracyMeters.isFinite ||
+        distanceFromTrailMeters > 25 ||
+        target.distanceFromTrailMeters > 25) {
+      return null;
+    }
+    return target.sectionAlong - sectionAlong;
+  }
+
   const TrailProgress({
+    required this.sectionIndex,
+    required this.sectionAlong,
     required this.distanceFromTrailMeters,
     required this.remainingMeters,
     required this.routeLengthMeters,
@@ -37,9 +55,29 @@ enum GpsNavigationStartError implements Exception {
   servicesDisabled,
   permissionRequired,
   invalidTrail,
+  inaccurate,
+}
+
+class TrailStartTooFar implements Exception {
+  final double meters;
+  final ({double lat, double lon})? destination;
+  final Position? origin;
+  const TrailStartTooFar(this.meters, {this.destination, this.origin});
 }
 
 class GpsNavigationService {
+  static const startRadiusMeters = 100;
+
+  static void checkStart(double meters, double accuracy) {
+    if (!accuracy.isFinite ||
+        accuracy < 0 ||
+        accuracy > 50 ||
+        !meters.isFinite) {
+      throw GpsNavigationStartError.inaccurate;
+    }
+    if (meters > startRadiusMeters) throw TrailStartTooFar(meters);
+  }
+
   StreamSubscription<Position>? _subscription;
 
   Future<void> start({
@@ -70,24 +108,45 @@ class GpsNavigationService {
       throw GpsNavigationStartError.invalidTrail;
     }
 
+    final position = await Geolocator.getCurrentPosition(
+      locationSettings: const LocationSettings(
+        accuracy: LocationAccuracy.high,
+        timeLimit: Duration(seconds: 15),
+      ),
+    );
+    final start = parts.first.first;
+    final distance = Geolocator.distanceBetween(
+      position.latitude,
+      position.longitude,
+      start.lat,
+      start.lon,
+    );
+    try {
+      checkStart(distance, position.accuracy);
+    } on TrailStartTooFar {
+      throw TrailStartTooFar(
+        distance,
+        origin: position,
+        destination: (lat: start.lat, lon: start.lon),
+      );
+    }
+
     final settings = LocationSettings(
       accuracy: LocationAccuracy.high,
       // Accept improved fixes while the hiker is standing still.
       distanceFilter: 0,
     );
 
-    _subscription = Geolocator.getPositionStream(
-      locationSettings: settings,
-    ).listen(
-      (position) {
-        try {
-          onUpdate(position, _calculate(parts, position));
-        } catch (error) {
-          onError(error);
-        }
-      },
-      onError: onError,
-    );
+    _subscription = Geolocator.getPositionStream(locationSettings: settings)
+        .listen((position) {
+          try {
+            onUpdate(position, _calculate(parts, position));
+          } catch (error) {
+            onError(error);
+          }
+        }, onError: onError);
+    // Populate the panel immediately from the fix used to validate the start.
+    onUpdate(position, _calculate(parts, position));
   }
 
   Future<void> stop() async {
@@ -95,9 +154,7 @@ class GpsNavigationService {
     _subscription = null;
   }
 
-  List<List<_Point>> _extractParts(
-    Map<String, dynamic> geometry,
-  ) {
+  List<List<_Point>> _extractParts(Map<String, dynamic> geometry) {
     final type = geometry['type'];
     final raw = geometry['coordinates'];
 
@@ -106,8 +163,8 @@ class GpsNavigationService {
     final coordinateGroups = type == 'LineString'
         ? [raw]
         : type == 'MultiLineString'
-            ? raw
-            : <dynamic>[];
+        ? raw
+        : <dynamic>[];
 
     final parts = <List<_Point>>[];
 
@@ -137,35 +194,42 @@ class GpsNavigationService {
     return parts;
   }
 
-  TrailProgress _calculate(
+  TrailProgress project(HikingRoute route, double latitude, double longitude) =>
+      _project(_extractParts(route.geometry), latitude, longitude, 0);
+
+  TrailProgress _calculate(List<List<_Point>> parts, Position position) =>
+      _project(parts, position.latitude, position.longitude, position.accuracy);
+
+  TrailProgress _project(
     List<List<_Point>> parts,
-    Position position,
+    double latitude,
+    double longitude,
+    double accuracy,
   ) {
     // Local metric projection around the current GPS position.
     // Suitable for calculating nearby trail distances.
     const earthRadius = 6371000.0;
 
-    final latitudeRadians = position.latitude * math.pi / 180;
+    final latitudeRadians = latitude * math.pi / 180;
     final cosLatitude = math.cos(latitudeRadians);
 
     double x(_Point point) =>
-        (point.lon - position.longitude) *
-        math.pi / 180 * earthRadius * cosLatitude;
+        (point.lon - longitude) * math.pi / 180 * earthRadius * cosLatitude;
 
     double y(_Point point) =>
-        (point.lat - position.latitude) *
-        math.pi / 180 * earthRadius;
+        (point.lat - latitude) * math.pi / 180 * earthRadius;
 
     double bestDistance = double.infinity;
     double bestAlong = 0;
     double totalLength = 0;
+    var closestSection = 0;
     double? trailBearing;
     double? approachBearing;
 
     // Progress is only unambiguous for a single ordered line.
     final canEstimateProgress = parts.length == 1;
 
-    for (final part in parts) {
+    for (final (index, part) in parts.indexed) {
       double partLength = 0;
 
       for (var i = 0; i < part.length - 1; i++) {
@@ -180,20 +244,26 @@ class GpsNavigationService {
         final lengthSquared = dx * dx + dy * dy;
         if (lengthSquared == 0) continue;
 
-        final t = ((-ax * dx - ay * dy) / lengthSquared)
-            .clamp(0.0, 1.0);
+        final t = ((-ax * dx - ay * dy) / lengthSquared).clamp(0.0, 1.0);
 
         final closestX = ax + t * dx;
         final closestY = ay + t * dy;
 
-        final distance = math.sqrt(
-          closestX * closestX + closestY * closestY,
-        );
+        final distance = math.sqrt(closestX * closestX + closestY * closestY);
 
-        final length = math.sqrt(lengthSquared);
+        // Keep marker positions fixed as the user's latitude changes.
+        final meanLat = (part[i].lat + part[i + 1].lat) * math.pi / 360;
+        final east =
+            (part[i + 1].lon - part[i].lon) *
+            math.pi /
+            180 *
+            earthRadius *
+            math.cos(meanLat);
+        final length = math.sqrt(east * east + dy * dy);
 
         if (distance < bestDistance) {
           bestDistance = distance;
+          closestSection = index;
           bestAlong = partLength + length * t;
           trailBearing = math.atan2(dx, dy) * 180 / math.pi;
           approachBearing = math.atan2(closestX, closestY) * 180 / math.pi;
@@ -205,22 +275,18 @@ class GpsNavigationService {
       totalLength += partLength;
     }
 
-    final accuracy = position.accuracy;
-
     // Only flag off-trail when GPS uncertainty does not
     // reasonably explain the measured displacement.
-    final offTrail =
-        accuracy <= 50 &&
-        bestDistance - accuracy > 40;
+    final offTrail = accuracy <= 50 && bestDistance - accuracy > 40;
 
     return TrailProgress(
+      sectionIndex: closestSection,
+      sectionAlong: bestAlong,
       distanceFromTrailMeters: bestDistance,
       remainingMeters: canEstimateProgress
           ? math.max(0, totalLength - bestAlong)
           : null,
-      routeLengthMeters: canEstimateProgress
-          ? totalLength
-          : null,
+      routeLengthMeters: canEstimateProgress ? totalLength : null,
       gpsAccuracyMeters: accuracy,
       offTrail: offTrail,
       progressAvailable: canEstimateProgress,

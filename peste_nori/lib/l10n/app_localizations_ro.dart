@@ -12,6 +12,57 @@ class AppLocalizationsRo extends AppLocalizations {
   String get appTitle => 'Peste Nori';
 
   @override
+  String get trailCheckpoints => 'Puncte de control';
+
+  @override
+  String get checkpointHint => 'Atinge un reper sau ține apăsat pe hartă pentru a adăuga un punct.';
+
+  @override
+  String get addCheckpoint => 'Adaugă punct';
+
+  @override
+  String get removeCheckpoint => 'Elimină punctul';
+
+  @override
+  String get straightLine => 'În linie dreaptă';
+
+  @override
+  String get alongTrail => 'Pe traseu';
+
+  @override
+  String get checkpointLabel => 'Punct';
+
+  @override
+  String get checkpointBehind => 'În urmă';
+
+  @override
+  String get approachTitle => 'Indicații spre începutul traseului';
+
+  @override
+  String get walkBrouter => 'Pe jos cu BRouter';
+
+  @override
+  String get driveMaps => 'Cu mașina prin Google Maps';
+
+  @override
+  String get approachPrivacy => 'Pentru ruta pe jos, poziția GPS și începutul traseului sunt trimise online la BRouter.';
+
+  @override
+  String get approachFailed => 'Ruta pe jos nu este disponibilă. Încearcă Google Maps.';
+
+  @override
+  String get walkMaps => 'Pe jos cu Google Maps';
+
+  @override
+  String get atTrailhead => 'Ai ajuns la începutul traseului. Începi drumeția?';
+
+  @override
+  String get directionsFailed => 'Nu s-au putut deschide indicațiile.';
+
+  @override
+  String get beginHike => 'Începe drumeția';
+
+  @override
   String get welcome => 'Bun venit';
 
   @override
@@ -302,10 +353,12 @@ class AppLocalizationsRo extends AppLocalizations {
   String get trailNavigation => 'Navigare pe traseu';
 
   @override
-  String get findingWalkingDirections => 'Se caută indicații de mers pe jos…';
+  String trailStartTooFar(int distance, int radius) {
+    return 'Începutul traseului · $distance m în linie dreaptă. Poți începe drumeția de la cel mult $radius m.';
+  }
 
   @override
-  String get walkingDirectionsUnavailable => 'Indicațiile de mers pe jos nu sunt disponibile';
+  String get retryAccurateGps => 'Poziția GPS este imprecisă. Încearcă din nou într-un loc deschis.';
 
   @override
   String get retry => 'Încearcă din nou';

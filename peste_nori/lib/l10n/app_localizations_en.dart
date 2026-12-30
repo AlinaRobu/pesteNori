@@ -12,6 +12,57 @@ class AppLocalizationsEn extends AppLocalizations {
   String get appTitle => 'Peste Nori';
 
   @override
+  String get trailCheckpoints => 'Checkpoints';
+
+  @override
+  String get checkpointHint => 'Tap a landmark or long-press the map to add a checkpoint.';
+
+  @override
+  String get addCheckpoint => 'Add checkpoint';
+
+  @override
+  String get removeCheckpoint => 'Remove checkpoint';
+
+  @override
+  String get straightLine => 'Straight line';
+
+  @override
+  String get alongTrail => 'Along trail';
+
+  @override
+  String get checkpointLabel => 'Checkpoint';
+
+  @override
+  String get checkpointBehind => 'Behind you';
+
+  @override
+  String get approachTitle => 'Directions to trail start';
+
+  @override
+  String get walkBrouter => 'Walk with BRouter';
+
+  @override
+  String get driveMaps => 'Drive with Google Maps';
+
+  @override
+  String get approachPrivacy => 'Walking sends your GPS position and the trail start to BRouter online.';
+
+  @override
+  String get approachFailed => 'Walking route unavailable. Try Google Maps.';
+
+  @override
+  String get walkMaps => 'Walk with Google Maps';
+
+  @override
+  String get atTrailhead => 'You’re at the trail start. Start hiking?';
+
+  @override
+  String get directionsFailed => 'Couldn’t open directions.';
+
+  @override
+  String get beginHike => 'Start hike';
+
+  @override
   String get welcome => 'Welcome';
 
   @override
@@ -302,10 +353,12 @@ class AppLocalizationsEn extends AppLocalizations {
   String get trailNavigation => 'Trail navigation';
 
   @override
-  String get findingWalkingDirections => 'Finding walking directions…';
+  String trailStartTooFar(int distance, int radius) {
+    return 'Trail start · $distance m in a straight line. Start hiking within $radius m.';
+  }
 
   @override
-  String get walkingDirectionsUnavailable => 'Walking directions unavailable';
+  String get retryAccurateGps => 'GPS accuracy is too low. Try again with a clearer view of the sky.';
 
   @override
   String get retry => 'Retry';

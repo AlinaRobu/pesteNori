@@ -1,36 +1,10 @@
 import 'dart:math' as math;
 
-import 'package:cloud_functions/cloud_functions.dart';
 import 'package:maplibre_gl/maplibre_gl.dart';
 
 import '../models/HikingRoute.dart';
 
 class TrailEntryService {
-  static Future<List<LatLng>?> walkingApproach(
-    HikingRoute route,
-    LatLng userLocation,
-  ) async {
-    final entries = _nearbyPoints(route, userLocation);
-    if (entries.isEmpty) return null;
-
-    final function = FirebaseFunctions.instanceFor(region: 'europe-west1')
-        .httpsCallable(
-          'walkingApproach',
-          options: HttpsCallableOptions(timeout: const Duration(seconds: 20)),
-        );
-    final result = await function.call<Map<String, dynamic>>({
-      'start': [userLocation.longitude, userLocation.latitude],
-      'entries': [
-        for (final entry in entries) [entry.longitude, entry.latitude],
-      ],
-    });
-    final coordinates = result.data['coordinates'] as List?;
-    return coordinates?.map((point) {
-      final pair = point as List;
-      return LatLng((pair[1] as num).toDouble(), (pair[0] as num).toDouble());
-    }).toList();
-  }
-
   static const _earthRadius = 6371000.0;
 
   static ({HikingRoute route, double distanceMeters})? trailNearLandmark(
@@ -118,31 +92,5 @@ class TrailEntryService {
         yield (x: px, y: py, distanceSquared: px * px + py * py);
       }
     }
-  }
-
-  static List<LatLng> _nearbyPoints(HikingRoute route, LatLng userLocation) {
-    final cosLat = math.cos(userLocation.latitude * math.pi / 180);
-    final projections = _segmentProjections(route, userLocation).toList();
-    projections.sort((a, b) => a.distanceSquared.compareTo(b.distanceSquared));
-    final candidates = <({double x, double y})>[];
-    for (final point in projections) {
-      final tooClose = candidates.any((candidate) {
-        final dx = point.x - candidate.x;
-        final dy = point.y - candidate.y;
-        return dx * dx + dy * dy < 75 * 75;
-      });
-      if (tooClose) continue;
-      candidates.add((x: point.x, y: point.y));
-      if (candidates.length == 3) break;
-    }
-
-    return candidates.map((point) {
-      final latitude =
-          userLocation.latitude + point.y / _earthRadius * 180 / math.pi;
-      final longitude =
-          userLocation.longitude +
-          point.x / (_earthRadius * cosLat) * 180 / math.pi;
-      return LatLng(latitude, longitude);
-    }).toList();
   }
 }

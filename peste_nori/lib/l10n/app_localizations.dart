@@ -101,6 +101,108 @@ abstract class AppLocalizations {
   /// **'Peste Nori'**
   String get appTitle;
 
+  /// No description provided for @trailCheckpoints.
+  ///
+  /// In en, this message translates to:
+  /// **'Checkpoints'**
+  String get trailCheckpoints;
+
+  /// No description provided for @checkpointHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Tap a landmark or long-press the map to add a checkpoint.'**
+  String get checkpointHint;
+
+  /// No description provided for @addCheckpoint.
+  ///
+  /// In en, this message translates to:
+  /// **'Add checkpoint'**
+  String get addCheckpoint;
+
+  /// No description provided for @removeCheckpoint.
+  ///
+  /// In en, this message translates to:
+  /// **'Remove checkpoint'**
+  String get removeCheckpoint;
+
+  /// No description provided for @straightLine.
+  ///
+  /// In en, this message translates to:
+  /// **'Straight line'**
+  String get straightLine;
+
+  /// No description provided for @alongTrail.
+  ///
+  /// In en, this message translates to:
+  /// **'Along trail'**
+  String get alongTrail;
+
+  /// No description provided for @checkpointLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Checkpoint'**
+  String get checkpointLabel;
+
+  /// No description provided for @checkpointBehind.
+  ///
+  /// In en, this message translates to:
+  /// **'Behind you'**
+  String get checkpointBehind;
+
+  /// No description provided for @approachTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Directions to trail start'**
+  String get approachTitle;
+
+  /// No description provided for @walkBrouter.
+  ///
+  /// In en, this message translates to:
+  /// **'Walk with BRouter'**
+  String get walkBrouter;
+
+  /// No description provided for @driveMaps.
+  ///
+  /// In en, this message translates to:
+  /// **'Drive with Google Maps'**
+  String get driveMaps;
+
+  /// No description provided for @approachPrivacy.
+  ///
+  /// In en, this message translates to:
+  /// **'Walking sends your GPS position and the trail start to BRouter online.'**
+  String get approachPrivacy;
+
+  /// No description provided for @approachFailed.
+  ///
+  /// In en, this message translates to:
+  /// **'Walking route unavailable. Try Google Maps.'**
+  String get approachFailed;
+
+  /// No description provided for @walkMaps.
+  ///
+  /// In en, this message translates to:
+  /// **'Walk with Google Maps'**
+  String get walkMaps;
+
+  /// No description provided for @atTrailhead.
+  ///
+  /// In en, this message translates to:
+  /// **'You’re at the trail start. Start hiking?'**
+  String get atTrailhead;
+
+  /// No description provided for @directionsFailed.
+  ///
+  /// In en, this message translates to:
+  /// **'Couldn’t open directions.'**
+  String get directionsFailed;
+
+  /// No description provided for @beginHike.
+  ///
+  /// In en, this message translates to:
+  /// **'Start hike'**
+  String get beginHike;
+
   /// No description provided for @welcome.
   ///
   /// In en, this message translates to:
@@ -677,17 +779,17 @@ abstract class AppLocalizations {
   /// **'Trail navigation'**
   String get trailNavigation;
 
-  /// No description provided for @findingWalkingDirections.
+  /// No description provided for @trailStartTooFar.
   ///
   /// In en, this message translates to:
-  /// **'Finding walking directions…'**
-  String get findingWalkingDirections;
+  /// **'Trail start · {distance} m in a straight line. Start hiking within {radius} m.'**
+  String trailStartTooFar(int distance, int radius);
 
-  /// No description provided for @walkingDirectionsUnavailable.
+  /// No description provided for @retryAccurateGps.
   ///
   /// In en, this message translates to:
-  /// **'Walking directions unavailable'**
-  String get walkingDirectionsUnavailable;
+  /// **'GPS accuracy is too low. Try again with a clearer view of the sky.'**
+  String get retryAccurateGps;
 
   /// No description provided for @retry.
   ///

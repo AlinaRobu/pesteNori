@@ -1,5 +1,8 @@
 
 import 'dart:convert';
+import 'package:http/http.dart' as http;
+import 'package:url_launcher/url_launcher.dart';
+import 'services/TrailDirections.dart';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
@@ -11,6 +14,7 @@ import 'package:geolocator/geolocator.dart';
 import '../../services/HikeHistoryService.dart';
 
 import './models/HikingRoute.dart';
+import './models/TrailStops.dart';
 import './services/RouteDataService.dart';
 import './services/GpsNavigationService.dart';
 import './services/TrailEntryService.dart';
@@ -70,24 +74,28 @@ class _MapScreenState extends State<MapScreen> {
 
   bool _isNavigating = false;
   bool _startingNavigation = false;
+  TrailDirections? _approach;
+  late LatLng _approachOrigin;
+  double _approachMeters = 0;
+  http.Client? _routingClient;
+  bool _walking = false;
+  bool _routingFailed = false;
   bool _followCamera = true;
   final _mapKey = GlobalKey();
   final _navigationPanelKey = GlobalKey();
   EdgeInsets _navigationInsets = EdgeInsets.zero;
-  List<LatLng>? _walkingApproach;
-  bool _loadingWalkingApproach = false;
-  bool _walkingApproachUnavailable = false;
   bool _navigationCameraScheduled = false;
 
   Position? _currentPosition;
+  bool _locating = false;
   TrailProgress? _trailProgress;
+  final _checkpoints = <({String name, LatLng point, TrailProgress projection})>[];
+  int _nextCheckpoint = 1;
+  int _routeStopCount = 0;
   bool _navigationExpanded = false;
 
-  static const String _entrySourceId = 'trail-entry-source';
-  static const String _entryLayerId = 'trail-entry-line';
 
   int _navigationSession = 0;
-  int? _visibleApproachSession;
 
   bool _locationPermissionGranted = false;
   bool _centerOnFirstLocation = true;
@@ -113,6 +121,7 @@ class _MapScreenState extends State<MapScreen> {
 
   @override
   void dispose() {
+    _routingClient?.close();
     _gpsService.stop();
     _mapBearing.dispose();
     super.dispose();
@@ -212,7 +221,40 @@ class _MapScreenState extends State<MapScreen> {
       if (!mounted) return;
 
       setState(() {
-        _styleJson = text;
+        style['sources']['approach'] = {
+          'type': 'geojson', 'data': _emptyApproach,
+        };
+        style['layers'].add({
+          'id': 'approach-line', 'source': 'approach', 'type': 'line',
+          'paint': {
+            'line-color': '#6828CE', 'line-width': 5,
+            'line-dasharray': [2, 1.5],
+          },
+        });
+        style['sources']['checkpoints'] = {'type':'geojson','data':_emptyApproach};
+        style['layers'].add({
+          'id':'checkpoint-pins','source':'checkpoints','type':'circle',
+          'paint':{'circle-radius':7,'circle-color':'#742ACA','circle-stroke-width':2,'circle-stroke-color':'#FFFFFF'},
+        });
+        style['layers'].add({
+          'id': 'checkpoint-names',
+          'source': 'checkpoints',
+          'type': 'symbol',
+          'layout': {
+            'text-field': ['get', 'name'],
+            'text-font': ['Noto Sans Regular'],
+            'text-size': 14,
+            'text-anchor': 'bottom',
+            'text-offset': [0, -0.75],
+            'text-allow-overlap': true,
+          },
+          'paint': {
+            'text-color': '#411578',
+            'text-halo-color': '#FFFFFF',
+            'text-halo-width': 2,
+          },
+        });
+        _styleJson = jsonEncode(style);
         _status = translations.mapStyleLoaded;
       });
     } catch (e) {
@@ -230,6 +272,18 @@ class _MapScreenState extends State<MapScreen> {
   }
 
   Future<void> _onUserLocationUpdated(UserLocation location) async {
+    final target = _approach?.destination;
+    final accuracy = location.horizontalAccuracy;
+    if (target != null && accuracy != null && accuracy >= 0 && accuracy <= 50 &&
+        DateTime.now().difference(location.timestamp).inSeconds.abs() <= 30) {
+      final p = location.position;
+      setState(() {
+        _approachOrigin = p;
+        _approachMeters = Geolocator.distanceBetween(
+          p.latitude, p.longitude, target.latitude, target.longitude,
+        );
+      });
+    }
     final controller = _controller;
     if (controller == null || !_centerOnFirstLocation) return;
     _centerOnFirstLocation = false;
@@ -251,7 +305,7 @@ class _MapScreenState extends State<MapScreen> {
     if (controller == null) return;
 
     _renderer = TrailShieldRenderer(controller);
-    _visibleApproachSession = null;
+    if (_checkpoints.isNotEmpty) _refreshPins();
 
     _routesLoaded = false;
 
@@ -309,8 +363,9 @@ class _MapScreenState extends State<MapScreen> {
 
   Future<void> _onMapClick(
     math.Point<double> point,
-    LatLng coordinates,
-  ) async {
+    LatLng coordinates, {
+    bool checkpoint = false,
+  }) async {
     final controller = _controller;
     final renderer = _renderer;
     if (controller == null ||
@@ -327,7 +382,7 @@ class _MapScreenState extends State<MapScreen> {
       HikingRoute? route;
       ({String name, double distanceMeters})? landmark;
       final shieldLayers = renderer.interactiveLayers;
-      if (_routesLoaded && shieldLayers.isNotEmpty) {
+      if (!checkpoint && _routesLoaded && shieldLayers.isNotEmpty) {
         final shields = await controller.queryRenderedFeatures(
           point,
           shieldLayers,
@@ -373,6 +428,11 @@ class _MapScreenState extends State<MapScreen> {
                   (position[0] as num).toDouble(),
                 )
               : coordinates;
+          if (session != _navigationSession) return;
+          if (_isNavigating || checkpoint) {
+            await _chooseCheckpoint(target, name);
+            return;
+          }
           final nearby = TrailEntryService.trailNearLandmark(
             renderer.routesById.values,
             target,
@@ -387,6 +447,10 @@ class _MapScreenState extends State<MapScreen> {
         }
       }
 
+      if (checkpoint && mounted && session == _navigationSession) {
+        await _chooseCheckpoint(coordinates, null);
+        return;
+      }
       final selectedRoute = route;
       if (selectedRoute == null ||
           !mounted ||
@@ -419,6 +483,21 @@ class _MapScreenState extends State<MapScreen> {
     await renderer.selectRoute(route);
     if (!mounted || renderer != _renderer) return;
     setState(() {
+      _resetApproach();
+      if (route != _selectedRoute) {
+        _clearCheckpoints();
+        for (final stop in trailStops(route)) {
+          _checkpoints.add((
+            name: stop.name,
+            point: stop.point,
+            projection: _gpsService.project(
+              route, stop.point.latitude, stop.point.longitude,
+            ),
+          ));
+        }
+        _routeStopCount = _checkpoints.length;
+        if (_routeStopCount > 0) _refreshPins();
+      }
       _selectedRoute = route;
       _selectedLandmark = landmark;
       _status = translations.selectedTrail(route.displayName(translations.unnamedTrail));
@@ -470,10 +549,16 @@ class _MapScreenState extends State<MapScreen> {
                 ),
                 const SizedBox(height: 8),
                 if (landmark != null) Text(translations.nearLandmark(landmark)),
+                if (route.from != null) Text(translations.trailStart(route.from!)),
                 if (route.to != null) Text(translations.trailDestination(route.to!)),
                 if (route.distanceKm != null)
                   Text(translations.trailLength(route.distanceKm.toString())),
                 if (route.symbol != null) Text(translations.trailMarking(route.symbol!)),
+                if (route.network != null) Text(translations.trailNetwork(route.network!)),
+                if (route.description?.trim().isNotEmpty == true) ...[
+                  const SizedBox(height: 12),
+                  Text(route.description!),
+                ],
               ],
             ),
           ),
@@ -491,6 +576,8 @@ class _MapScreenState extends State<MapScreen> {
   Future<void> _clearSelection() async {
     if (_selectedRoute == null) return;
     setState(() {
+      _resetApproach();
+      _clearCheckpoints();
       _selectedRoute = null;
       _selectedLandmark = null;
     });
@@ -550,16 +637,6 @@ class _MapScreenState extends State<MapScreen> {
 
             if (route.network != null)
               Text(translations.trailNetwork(route.network!)),
-
-            if (route.description != null &&
-                route.description!.isNotEmpty) ...[
-              const SizedBox(height: 8),
-              Text(
-                route.description!,
-                maxLines: 3,
-                overflow: TextOverflow.ellipsis,
-              ),
-            ],
 
             const SizedBox(height: 12),
 
@@ -794,14 +871,123 @@ class _MapScreenState extends State<MapScreen> {
     );
   }
 
+  static const _emptyApproach = <String, dynamic>{
+    'type': 'FeatureCollection', 'features': [],
+  };
+
+  void _resetApproach() {
+    if (_approach == null) return;
+    _routingClient?.close();
+    _routingClient = null;
+    _approach = null;
+    _walking = false;
+    _routingFailed = false;
+    _controller?.setGeoJsonSource('approach', _emptyApproach).catchError(
+      (Object e) => debugPrint('Could not clear approach: $e'),
+    );
+  }
+
+  Future<void> _walkToStart() async {
+    final approach = _approach;
+    final controller = _controller;
+    if (approach == null || controller == null || _routingClient != null) return;
+    final client = http.Client();
+    setState(() => _routingClient = client);
+    try {
+      final points = await approach.walk(_approachOrigin, client);
+      if (!mounted || client != _routingClient) return;
+      await controller.setGeoJsonSource('approach', {
+        'type': 'FeatureCollection',
+        'features': [
+          {
+            'type': 'Feature', 'properties': <String, dynamic>{},
+            'geometry': {
+              'type': 'LineString',
+              'coordinates': [for (final p in points) [p.longitude, p.latitude]],
+            },
+          },
+        ],
+      });
+      if (!mounted || client != _routingClient) return;
+      _walking = true;
+      final lat = points.map((p) => p.latitude);
+      final lon = points.map((p) => p.longitude);
+      await controller.animateCamera(CameraUpdate.newLatLngBounds(
+        LatLngBounds(
+          southwest: LatLng(lat.reduce(math.min), lon.reduce(math.min)),
+          northeast: LatLng(lat.reduce(math.max), lon.reduce(math.max)),
+        ),
+        left: 36, right: 36, top: 60, bottom: 220,
+      ));
+    } catch (_) {
+      if (mounted && client == _routingClient) _routingFailed = !_walking;
+    } finally {
+      client.close();
+      if (mounted && client == _routingClient) setState(() => _routingClient = null);
+    }
+  }
+
+  Future<void> _openDirections(bool drive) async {
+    final approach = _approach!;
+    for (final uri in [
+      if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android)
+        approach.androidNavigation(drive),
+      approach.maps(drive),
+    ]) {
+      if (!mounted || approach != _approach) return;
+      try {
+        if (await launchUrl(uri, mode: LaunchMode.externalApplication)) return;
+      } catch (error) {
+        debugPrint('Directions launch failed (${uri.scheme}): ${error.runtimeType}');
+      }
+    }
+    if (mounted && approach == _approach) _showMapMessage(translations.directionsFailed);
+  }
+
+  Widget _approachPanel() {
+    final arrived = _approachMeters <= GpsNavigationService.startRadiusMeters;
+    return Card(child: Padding(
+      padding: const EdgeInsets.all(12),
+      child: Column(mainAxisSize: MainAxisSize.min, children: [
+        Row(children: [
+          Expanded(child: Text(arrived ? translations.atTrailhead : translations.approachTitle,
+              style: Theme.of(context).textTheme.titleMedium)),
+          IconButton(icon: const Icon(Icons.close), tooltip: translations.cancel,
+              onPressed: _startingNavigation ? null : () => setState(_resetApproach)),
+        ]),
+        if (arrived)
+          FilledButton(onPressed: _startingNavigation ? null : _startNavigation,
+              child: Text(translations.beginHike))
+        else ...[
+          Text(translations.trailStartTooFar(_approachMeters.ceil(),
+              GpsNavigationService.startRadiusMeters)),
+          if (_routingClient != null)
+            const LinearProgressIndicator()
+          else if (_walking)
+            const Text('BRouter · © OpenStreetMap contributors')
+          else ...[
+            Text(_routingFailed ? translations.approachFailed : translations.approachPrivacy),
+            Wrap(alignment: WrapAlignment.center, children: [
+              FilledButton.icon(icon: const Icon(Icons.directions_walk),
+                onPressed: _routingFailed ? () => _openDirections(false) : _walkToStart,
+                label: Text(_routingFailed ? translations.walkMaps : translations.walkBrouter)),
+              if (TrailDirections.offerDriving(_approachMeters))
+                TextButton.icon(icon: const Icon(Icons.directions_car),
+                  onPressed: () => _openDirections(true), label: Text(translations.driveMaps)),
+            ]),
+          ],
+        ],
+      ]),
+    ));
+  }
+
   Future<void> _startNavigation() async {
     final route = _selectedRoute;
 
     if (route == null || _startingNavigation || _selectingMapFeature) return;
 
     _followCamera = true;
-    _navigationExpanded = false;
-    _walkingApproach = null;
+    _navigationExpanded = _routeStopCount > 0;
     final session = ++_navigationSession;
 
     setState(() {
@@ -828,15 +1014,7 @@ class _MapScreenState extends State<MapScreen> {
             _setHikingView(false);
           } else if (progress.gpsAccuracyMeters <= 25 &&
               progress.distanceFromTrailMeters <= 25) {
-            _walkingApproachUnavailable = false;
             _setHikingView(true);
-          }
-          if (!_hikingView &&
-              progress.gpsAccuracyMeters <= 50 &&
-              progress.distanceFromTrailMeters >
-                  math.max(25, progress.gpsAccuracyMeters) &&
-              !_walkingApproachUnavailable) {
-            _requestWalkingApproach();
           }
           _scheduleNavigationCamera();
         },
@@ -854,6 +1032,7 @@ class _MapScreenState extends State<MapScreen> {
         return;
       }
 
+      _resetApproach();
       _saveHikeStart(route, DateTime.now());
       setState(() {
         _isNavigating = true;
@@ -865,11 +1044,27 @@ class _MapScreenState extends State<MapScreen> {
         _status = switch (e) {
           GpsNavigationStartError.servicesDisabled => translations.locationServicesRequired,
           GpsNavigationStartError.permissionRequired => translations.locationPermissionRequired,
+          TrailStartTooFar(:final meters) => translations.trailStartTooFar(
+            meters.ceil(), GpsNavigationService.startRadiusMeters,
+          ),
+          GpsNavigationStartError.inaccurate => translations.retryAccurateGps,
           GpsNavigationStartError.invalidTrail => translations.invalidTrailGeometry,
           _ => translations.navigationStartError,
         };
         _isNavigating = false;
+        _followCamera = false;
       });
+      if (e case TrailStartTooFar(:final meters, origin: final origin?, destination: final target?)) {
+        setState(() {
+          _resetApproach();
+          _locationPermissionGranted = true;
+          _approach = TrailDirections(LatLng(target.lat, target.lon));
+          _approachOrigin = LatLng(origin.latitude, origin.longitude);
+          _approachMeters = meters;
+        });
+      } else {
+        _showMapMessage(_status!);
+      }
     } finally {
       if (mounted) {
         setState(() {
@@ -913,23 +1108,11 @@ class _MapScreenState extends State<MapScreen> {
     if (hike != null) _saveHikeEnd(hike, DateTime.now());
     final restoreMap = _setHikingView(false);
     _followCamera = false;
-    _walkingApproach = null;
-    _loadingWalkingApproach = false;
-    _walkingApproachUnavailable = false;
-    final approachSession = _visibleApproachSession;
-    _visibleApproachSession = null;
     await _gpsService.stop();
     await restoreMap;
 
     if (!mounted) return;
     await _clearNavigationInsets();
-    if (!mounted) return;
-    final controller = _controller;
-    if (approachSession != null && controller != null) {
-      await controller.removeLayer('$_entryLayerId-$approachSession');
-      await controller.removeSource('$_entrySourceId-$approachSession');
-    }
-
     if (!mounted) return;
     setState(() {
       _isNavigating = false;
@@ -956,15 +1139,9 @@ class _MapScreenState extends State<MapScreen> {
         return;
       }
       try {
-        final approach = _visibleApproachSession;
         await Future.wait([
           for (final layer in _cityLayerIds)
             controller.setLayerVisibility(layer, !hikingView),
-          if (approach != null)
-            controller.setLayerVisibility(
-              '$_entryLayerId-$approach',
-              !hikingView,
-            ),
         ]);
       } catch (error) {
         debugPrint('Hiking map layer update failed: $error');
@@ -973,8 +1150,149 @@ class _MapScreenState extends State<MapScreen> {
     return _hikingViewUpdate;
   }
 
+  void _clearCheckpoints() {
+    _nextCheckpoint = 1;
+    _routeStopCount = 0;
+    if (_checkpoints.isEmpty) return;
+    _checkpoints.clear();
+    _refreshPins();
+  }
+
+  void _refreshPins() {
+    _controller
+        ?.setGeoJsonSource('checkpoints', {
+          'type': 'FeatureCollection',
+          'features': [
+            for (final item in _checkpoints)
+              {
+                'type': 'Feature',
+                'properties': {'name': item.name},
+                'geometry': {
+                  'type': 'Point',
+                  'coordinates': [item.point.longitude, item.point.latitude],
+                },
+              },
+          ],
+        })
+        .catchError((Object error) => debugPrint('Checkpoint pins: $error'));
+    _scheduleNavigationCamera();
+  }
+
+  Future<void> _chooseCheckpoint(LatLng point, String? landmark) async {
+    final route = _selectedRoute;
+    if (!mounted || route == null || _startingNavigation || _pickingOfflineArea) {
+      return;
+    }
+    final existing = _checkpoints.indexWhere(
+      (c) =>
+          Geolocator.distanceBetween(
+            c.point.latitude,
+            c.point.longitude,
+            point.latitude,
+            point.longitude,
+          ) <
+          10,
+    );
+    if (existing >= 0 && existing < _routeStopCount) {
+      await _focusCheckpoint(_checkpoints[existing].point);
+      return;
+    }
+    final name = existing >= 0
+        ? _checkpoints[existing].name
+        : landmark ?? '${translations.checkpointLabel} $_nextCheckpoint';
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(name),
+        content: Text(
+          '${point.latitude.toStringAsFixed(5)}, ${point.longitude.toStringAsFixed(5)}',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: Text(translations.cancel),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: Text(
+              existing >= 0
+                  ? translations.removeCheckpoint
+                  : translations.addCheckpoint,
+            ),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || confirmed != true || route != _selectedRoute) return;
+    setState(() {
+      if (existing >= 0) {
+        _checkpoints.removeAt(existing);
+      } else {
+        _checkpoints.add((
+          name: name,
+          point: point,
+          projection: _gpsService.project(
+            route,
+            point.latitude,
+            point.longitude,
+          ),
+        ));
+        if (landmark == null) _nextCheckpoint++;
+        if (_isNavigating) _navigationExpanded = true;
+      }
+    });
+    _refreshPins();
+  }
+
+  Future<void> _focusCheckpoint(LatLng point) async {
+    setState(() {
+      _followCamera = false;
+      _navigationExpanded = false;
+    });
+    await _clearNavigationInsets();
+    if (!mounted) return;
+    await _controller?.animateCamera(CameraUpdate.newLatLngZoom(point, 16));
+  }
+
   Widget _navigationPanel() {
     final progress = _trailProgress;
+    final fix = _currentPosition;
+    final checkpoints = [
+      if (progress != null && fix != null)
+        for (final item in _checkpoints)
+          (
+            item: item,
+            along: progress.metersTo(item.projection),
+            direct: Geolocator.distanceBetween(
+              fix.latitude,
+              fix.longitude,
+              item.point.latitude,
+              item.point.longitude,
+            ),
+          ),
+    ];
+    int meters(double? along, double direct) =>
+        (along?.abs() ?? direct).round();
+    String method(double? along) => along == null
+        ? translations.straightLine
+        : along < -1
+        ? translations.checkpointBehind
+        : translations.alongTrail;
+    final nearest = checkpoints.skip(_routeStopCount > 0 ? 1 : 0).toList();
+    nearest.sort((a, b) {
+      final behindA = (a.along ?? 0) < -1;
+      final behindB = (b.along ?? 0) < -1;
+      if (behindA != behindB) return behindA ? 1 : -1;
+      return meters(a.along, a.direct).compareTo(meters(b.along, b.direct));
+    });
+    final next = nearest.firstOrNull;
+    if (_routeStopCount == 0) {
+      checkpoints
+        ..clear()
+        ..addAll(nearest);
+    }
+    final route = _selectedRoute;
+    final destination = route?.to?.trim();
 
     if (!_isNavigating) {
       return const SizedBox.shrink();
@@ -983,13 +1301,8 @@ class _MapScreenState extends State<MapScreen> {
     return Card(
       key: _navigationPanelKey,
       elevation: 4,
-      margin: const EdgeInsets.symmetric(
-        horizontal: 8,
-        vertical: 4,
-      ),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(12),
-      ),
+      margin: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -1003,10 +1316,7 @@ class _MapScreenState extends State<MapScreen> {
               _scheduleNavigationCamera();
             },
             child: Padding(
-              padding: const EdgeInsets.symmetric(
-                horizontal: 12,
-                vertical: 6,
-              ),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
               child: Row(
                 children: [
                   const Icon(
@@ -1017,12 +1327,30 @@ class _MapScreenState extends State<MapScreen> {
                   const SizedBox(width: 8),
 
                   Expanded(
-                    child: Text(
-                      translations.trailNavigation,
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600,
-                      ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          destination != null && destination.isNotEmpty
+                              ? translations.trailDestination(destination)
+                              : route?.displayName(translations.unnamedTrail) ??
+                                    translations.trailNavigation,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        if (!_navigationExpanded && next != null)
+                          Text(
+                            '${next.item.name} · ${meters(next.along, next.direct)} m · ${method(next.along)}',
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                      ],
                     ),
                   ),
 
@@ -1047,154 +1375,149 @@ class _MapScreenState extends State<MapScreen> {
             ),
           ),
 
-          if (!_hikingView && _loadingWalkingApproach)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 8),
-              child: Text(translations.findingWalkingDirections),
-            )
-          else if (!_hikingView && _walkingApproachUnavailable)
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Flexible(child: Text(translations.walkingDirectionsUnavailable)),
-                TextButton(
-                  onPressed: _requestWalkingApproach,
-                  child: Text(translations.retry),
-                ),
-              ],
-            )
-          else if (_walkingApproach == null &&
-              progress != null &&
-              progress.distanceFromTrailMeters > 25 &&
-              progress.gpsAccuracyMeters > 50)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 8),
-              child: Text(translations.waitingForAccurateGps),
-            ),
-
           // Only visible when expanded
           if (_navigationExpanded) ...[
             const Divider(height: 1),
 
-            Padding(
-              padding: const EdgeInsets.fromLTRB(
-                12, 8, 12, 8,
+            ConstrainedBox(
+              constraints: BoxConstraints(
+                maxHeight: MediaQuery.sizeOf(context).height * 0.4,
               ),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  if (progress == null)
-                    Text(
-                      translations.waitingForGps,
-                      style: const TextStyle(fontSize: 12),
-                    )
-                  else ...[
-                    Text(
-                      translations.distanceFromTrail(progress.distanceFromTrailMeters.toStringAsFixed(0)),
-                      style: const TextStyle(fontSize: 12),
-                    ),
-
-                    Text(
-                      translations.gpsAccuracy(progress.gpsAccuracyMeters.toStringAsFixed(0)),
-                      style: const TextStyle(fontSize: 12),
-                    ),
-
-                    if (progress.remainingMeters != null)
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (progress == null)
                       Text(
-                        translations.estimatedRemaining((progress.remainingMeters! / 1000).toStringAsFixed(2)),
+                        translations.waitingForGps,
+                        style: const TextStyle(fontSize: 12),
+                      )
+                    else ...[
+                      Text(
+                        translations.distanceFromTrail(
+                          progress.distanceFromTrailMeters.toStringAsFixed(0),
+                        ),
                         style: const TextStyle(fontSize: 12),
                       ),
 
-                    if (progress.offTrail)
-                      Padding(
-                        padding: const EdgeInsets.only(top: 6),
-                        child: Text(
-                          translations.offTrailWarning,
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: Colors.deepOrange,
-                            fontWeight: FontWeight.bold,
+                      Text(
+                        translations.gpsAccuracy(
+                          progress.gpsAccuracyMeters.toStringAsFixed(0),
+                        ),
+                        style: const TextStyle(fontSize: 12),
+                      ),
+
+                      if (progress.remainingMeters != null)
+                        Text(
+                          translations.estimatedRemaining(
+                            (progress.remainingMeters! / 1000).toStringAsFixed(
+                              2,
+                            ),
+                          ),
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                      const SizedBox(height: 6),
+                      Text(
+                        translations.trailCheckpoints,
+                        style: Theme.of(context).textTheme.labelLarge,
+                      ),
+                      if (checkpoints.isEmpty)
+                        Text(translations.checkpointHint),
+                      for (final (index, point) in checkpoints.indexed)
+                        ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          onTap: () => _focusCheckpoint(point.item.point),
+                          leading: index < _routeStopCount
+                              ? Text('${index + 1}')
+                              : const Icon(Icons.place_outlined),
+                          title: Text(point.item.name),
+                          subtitle: Text(method(point.along)),
+                          trailing: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text('${meters(point.along, point.direct)} m'),
+                              if (index < _routeStopCount)
+                                const Icon(Icons.location_on_outlined)
+                              else
+                                IconButton(
+                                  tooltip: translations.removeCheckpoint,
+                                  icon: const Icon(Icons.close, size: 18),
+                                  onPressed: () {
+                                    setState(() => _checkpoints.remove(point.item));
+                                    _refreshPins();
+                                  },
+                                ),
+                            ],
                           ),
                         ),
-                      ),
-                  ],
-
-                  const SizedBox(height: 6),
-
-                  // Compact icon controls
-                  Row(
-                    mainAxisAlignment:
-                        MainAxisAlignment.spaceEvenly,
-                    children: [
-                      IconButton(
-                        tooltip: translations.followGps,
-                        onPressed: () {
-                          setState(() {
-                            _followCamera = !_followCamera;
-                          });
-                          if (_followCamera) {
-                            _scheduleNavigationCamera();
-                          } else {
-                            _clearNavigationInsets();
-                          }
-                        },
-                        icon: Icon(
-                          _followCamera
-                              ? Icons.gps_fixed
-                              : Icons.gps_not_fixed,
-                          size: 20,
+                      if (progress.offTrail)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 6),
+                          child: Text(
+                            translations.offTrailWarning,
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: Colors.deepOrange,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
                         ),
-                        visualDensity: VisualDensity.compact,
-                      ),
-
-                      IconButton(
-                        tooltip: translations.showTrail,
-                        onPressed: () async {
-                          setState(() {
-                            _followCamera = false;
-                            _navigationExpanded = false;
-                          });
-                          await _clearNavigationInsets();
-                          if (mounted) await _zoomToSelectedRoute();
-                        },
-                        icon: const Icon(
-                          Icons.route,
-                          size: 20,
-                        ),
-                        visualDensity: VisualDensity.compact,
-                      ),
-
-                      IconButton(
-                        tooltip: translations.myLocation,
-                        onPressed: () async {
-                          setState(() {
-                            _followCamera = false;
-                            _navigationExpanded = false;
-                          });
-                          await _clearNavigationInsets();
-                          if (mounted) await _goToMyLocation();
-                        },
-                        icon: const Icon(
-                          Icons.my_location,
-                          size: 20,
-                        ),
-                        visualDensity: VisualDensity.compact,
-                      ),
-
-                      IconButton(
-                        tooltip: translations.stopNavigation,
-                        onPressed: _clearSelection,
-                        icon: const Icon(
-                          Icons.stop_circle_outlined,
-                          size: 20,
-                        ),
-                        visualDensity: VisualDensity.compact,
-                      ),
                     ],
-                  ),
-                ],
+                  ],
+                ),
               ),
+            ),
+
+            // Keep controls accessible when the checkpoint list scrolls.
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+              children: [
+                IconButton(
+                  tooltip: translations.followGps,
+                  onPressed: () {
+                    setState(() {
+                      _followCamera = !_followCamera;
+                    });
+                    if (_followCamera) {
+                      _scheduleNavigationCamera();
+                    } else {
+                      _clearNavigationInsets();
+                    }
+                  },
+                  icon: Icon(
+                    _followCamera ? Icons.gps_fixed : Icons.gps_not_fixed,
+                    size: 20,
+                  ),
+                  visualDensity: VisualDensity.compact,
+                ),
+
+                IconButton(
+                  tooltip: translations.showTrail,
+                  onPressed: () async {
+                    setState(() {
+                      _followCamera = false;
+                      _navigationExpanded = false;
+                    });
+                    await _clearNavigationInsets();
+                    if (mounted) await _zoomToSelectedRoute();
+                  },
+                  icon: const Icon(Icons.route, size: 20),
+                  visualDensity: VisualDensity.compact,
+                ),
+
+                IconButton(
+                  tooltip: translations.stopNavigation,
+                  onPressed: _clearSelection,
+                  icon: const Icon(Icons.stop_circle_outlined, size: 20),
+                  visualDensity: VisualDensity.compact,
+                ),
+              ],
             ),
           ],
         ],
@@ -1258,132 +1581,64 @@ class _MapScreenState extends State<MapScreen> {
   }
 
   Future<void> _goToMyLocation() async {
-    final position = _currentPosition;
-
-    if (position == null || _controller == null) return;
-
-    await _controller!.animateCamera(
-      CameraUpdate.newCameraPosition(
-        CameraPosition(
-          target: LatLng(
-            position.latitude,
-            position.longitude,
-          ),
-          zoom: 15,
-        ),
-      ),
-    );
-  }
-
-
-  Future<void> _requestWalkingApproach() async {
-    final position = _currentPosition;
-    final route = _selectedRoute;
-    if (_loadingWalkingApproach ||
-        _walkingApproach != null ||
-        _hikingView ||
-        !_isNavigating ||
-        position == null ||
-        route == null) {
-      return;
-    }
-
-    final session = _navigationSession;
-    setState(() {
-      _loadingWalkingApproach = true;
-      _walkingApproachUnavailable = false;
-    });
-    _scheduleNavigationCamera();
-
-    final shown = await _showConnectionToTrail(
-      LatLng(position.latitude, position.longitude),
-      route,
-      session,
-    );
-    if (!mounted || session != _navigationSession) return;
-    setState(() {
-      _loadingWalkingApproach = false;
-      _walkingApproachUnavailable = !shown && !_hikingView;
-    });
-    _scheduleNavigationCamera();
-  }
-
-  Future<bool> _showConnectionToTrail(
-    LatLng userLocation,
-    HikingRoute route,
-    int session,
-  ) async {
     final controller = _controller;
-    if (controller == null) return false;
-    final renderer = _renderer;
-
-    bool isCurrent() =>
-        mounted && session == _navigationSession && renderer == _renderer;
-    final source = '$_entrySourceId-$session';
-    final layer = '$_entryLayerId-$session';
-    var sourceAdded = false;
-    var layerAdded = false;
-    var approachShown = false;
+    if (_locating || controller == null) return;
+    final session = _navigationSession;
+    setState(() => _locating = true);
     try {
-      final approach = await TrailEntryService.walkingApproach(
-        route,
-        userLocation,
+      if (!await Geolocator.isLocationServiceEnabled()) {
+        if (mounted) _showMapMessage(translations.locationServicesRequired);
+        return;
+      }
+      var permission = await Geolocator.checkPermission();
+      if (!mounted) return;
+      if (permission == LocationPermission.denied) {
+        permission = await Geolocator.requestPermission();
+      }
+      if (!mounted) return;
+      if (permission != LocationPermission.whileInUse &&
+          permission != LocationPermission.always) {
+        _showMapMessage(translations.locationPermissionRequired);
+        return;
+      }
+      setState(() => _locationPermissionGranted = true);
+      final position = await Geolocator.getCurrentPosition(
+        locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.high,
+          timeLimit: Duration(seconds: 15),
+        ),
       );
-      if (!isCurrent() || _hikingView) return false;
-      if (approach != null) {
-        await controller.addGeoJsonSource(source, {
-          'type': 'FeatureCollection',
-          'features': [
-            {
-              'type': 'Feature',
-              'properties': <String, dynamic>{},
-              'geometry': {
-                'type': 'LineString',
-                'coordinates': [
-                  for (final point in approach)
-                    [point.longitude, point.latitude],
-                ],
-              },
-            },
-          ],
+      if (!mounted ||
+          controller != _controller ||
+          session != _navigationSession ||
+          _pickingOfflineArea ||
+          !widget.isVisible) {
+        return;
+      }
+      _centerOnFirstLocation = false;
+      if (_isNavigating) {
+        setState(() {
+          _followCamera = false;
+          _navigationExpanded = false;
         });
-        sourceAdded = true;
-        if (!isCurrent() || _hikingView) return false;
-
-        await controller.addLineLayer(
-          source,
-          layer,
-          const LineLayerProperties(
-            lineColor: '#00BFFF',
-            lineWidth: 4,
-            lineOpacity: 0.9,
+        await _clearNavigationInsets();
+        if (!mounted || controller != _controller || session != _navigationSession) return;
+      }
+      await controller.animateCamera(
+        CameraUpdate.newCameraPosition(
+          CameraPosition(
+            target: LatLng(position.latitude, position.longitude),
+            zoom: 15,
           ),
-        );
-        layerAdded = true;
-        if (!isCurrent() || _hikingView) return false;
-        _visibleApproachSession = session;
-        approachShown = true;
-        _walkingApproach = approach;
-        return true;
-      }
+        ),
+      );
     } catch (error) {
-      debugPrint('Trail approach error: $error');
+      if (mounted) _showMapMessage(translations.gpsError);
     } finally {
-      if (sourceAdded &&
-          !approachShown &&
-          mounted &&
-          renderer == _renderer) {
-        try {
-          if (layerAdded) await controller.removeLayer(layer);
-          await controller.removeSource(source);
-        } catch (error) {
-          debugPrint('Trail approach cleanup error: $error');
-        }
-      }
+      if (mounted) setState(() => _locating = false);
     }
-
-    return false;
   }
+
 
   void _scheduleNavigationCamera() {
     if (!_followCamera || _navigationCameraScheduled) return;
@@ -1418,9 +1673,7 @@ class _MapScreenState extends State<MapScreen> {
     );
 
     final target = LatLng(position.latitude, position.longitude);
-    final approachBearing = _hikingView ? null : _walkingBearing(target);
     final bearing =
-        approachBearing ??
         progress.forwardBearing ??
         controller.cameraPosition?.bearing ??
         0.0;
@@ -1448,43 +1701,6 @@ class _MapScreenState extends State<MapScreen> {
     } catch (error) {
       debugPrint('Navigation camera update failed: $error');
     }
-  }
-
-  double? _walkingBearing(LatLng position) {
-    final approach = _walkingApproach;
-    if (approach == null) return null;
-
-    var closestIndex = 0;
-    var closestDistance = double.infinity;
-    for (var i = 0; i < approach.length; i++) {
-      final point = approach[i];
-      final distance = Geolocator.distanceBetween(
-        position.latitude,
-        position.longitude,
-        point.latitude,
-        point.longitude,
-      );
-      if (distance < closestDistance) {
-        closestDistance = distance;
-        closestIndex = i;
-      }
-    }
-
-    for (final point in approach.skip(closestIndex)) {
-      if (Geolocator.distanceBetween(
-        position.latitude,
-        position.longitude,
-        point.latitude,
-        point.longitude,
-      ) < 20) continue;
-      return Geolocator.bearingBetween(
-        position.latitude,
-        position.longitude,
-        point.latitude,
-        point.longitude,
-      );
-    }
-    return null;
   }
 
   Future<void> _clearNavigationInsets() async {
@@ -1611,7 +1827,13 @@ class _MapScreenState extends State<MapScreen> {
                   trackCameraPosition: true,
                   onStyleLoadedCallback: _onStyleLoaded,
                   onMapClick: _onMapClick,
-                  onMapLongClick: _onMapClick,
+                  onMapLongClick: (point, coordinates) {
+                    if (_selectedRoute == null) {
+                      _onMapClick(point, coordinates);
+                    } else {
+                      _onMapClick(point, coordinates, checkpoint: true);
+                    }
+                  },
                   myLocationEnabled:
                       _locationPermissionGranted || _isNavigating,
                   myLocationTrackingMode: MyLocationTrackingMode.none,
@@ -1640,7 +1862,33 @@ class _MapScreenState extends State<MapScreen> {
                 Positioned(
                   top: 12,
                   right: 12,
-                  child: SafeArea(bottom: false, child: _mapCompass()),
+                  child: SafeArea(
+                    bottom: false,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _mapCompass(),
+                        if (!_pickingOfflineArea) ...[
+                          const SizedBox(height: 8),
+                          Material(
+                            color: Theme.of(context).colorScheme.surface,
+                            elevation: 3,
+                            shape: const CircleBorder(),
+                            child: IconButton(
+                              tooltip: translations.myLocation,
+                              onPressed: _locating ? null : _goToMyLocation,
+                              icon: _locating
+                                  ? const SizedBox.square(
+                                      dimension: 20,
+                                      child: CircularProgressIndicator(strokeWidth: 2),
+                                    )
+                                  : const Icon(Icons.my_location),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
                 ),
 
                 Positioned(
@@ -1653,6 +1901,8 @@ class _MapScreenState extends State<MapScreen> {
                         ? _offlineAreaPanel()
                         : _isNavigating
                         ? _navigationPanel()
+                        : _approach != null
+                        ? _approachPanel()
                         : _selectedRoute != null
                         ? _routePanel(_selectedRoute!)
                         : const SizedBox.shrink(),

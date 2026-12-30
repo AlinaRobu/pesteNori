@@ -1,5 +1,3 @@
-import 'dart:io';
-
 import 'package:flutter/material.dart';
 
 class ProfilePicture extends StatelessWidget {
@@ -18,13 +16,7 @@ class ProfilePicture extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    ImageProvider? imageProvider;
-
-    if (imageUrl != null && imageUrl!.isNotEmpty) {
-      imageProvider = NetworkImage(imageUrl!);
-    } else if(image != null){
-      imageProvider = image;
-    }
+    final photo = imageUrl?.isNotEmpty == true ? NetworkImage(imageUrl!) : null;
 
     return GestureDetector(
       onTap: onTap,
@@ -34,8 +26,11 @@ class ProfilePicture extends StatelessWidget {
           CircleAvatar(
             radius: radius,
             backgroundColor: const Color.fromARGB(255, 238, 238, 238),
-            backgroundImage: imageProvider,
-            child: imageProvider == null
+            foregroundImage: photo,
+            // Leave the local avatar visible if the download fails.
+            onForegroundImageError: photo == null ? null : (_, _) {},
+            backgroundImage: image,
+            child: image == null
                 ? Icon(
                     Icons.person,
                     size: radius,
